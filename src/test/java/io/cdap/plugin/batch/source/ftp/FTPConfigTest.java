@@ -32,6 +32,7 @@ import org.mockftpserver.fake.filesystem.FileEntry;
 import org.mockftpserver.fake.filesystem.FileSystem;
 import org.mockftpserver.fake.filesystem.UnixFakeFileSystem;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -131,6 +132,9 @@ public class FTPConfigTest {
     FTPLocation location = config.getLocation(collector);
     HashMap<String, String> fileSystemProperties = new HashMap<>();
     fileSystemProperties.put("fs.ftp.impl", FTPFileSystem.class.getName());
+    fileSystemProperties.put("fs.ftp.impl.disable.cache", "true");
+    fileSystemProperties.put("fs.sftp.impl", SFTPFileSystem.class.getName());
+    fileSystemProperties.put("fs.sftp.impl.disable.cache", "true");
     fileSystemProperties.put("fs.ftp.host", HOST);
     fileSystemProperties.put(String.format("fs.ftp.user.%s", HOST), USER2);
     fileSystemProperties.put("fs.ftp.host.port", String.valueOf(FTP_DEFAULT_PORT));
@@ -172,6 +176,8 @@ public class FTPConfigTest {
     fileSystemProperties.put("fs.sftp.host.port", String.valueOf(SFTP_DEFAULT_PORT));
     fileSystemProperties.put(String.format("fs.sftp.password.%s.%s", HOST, USER2), PASSWORD_WITH_SPECIAL_CHARACTERS);
     fileSystemProperties.put(FileInputFormat.SPLIT_MINSIZE, Long.toString(Long.MAX_VALUE));
+    fileSystemProperties.put("fs.ftp.impl", FTPFileSystem.class.getName());
+    fileSystemProperties.put("fs.ftp.impl.disable.cache", "true");
     fileSystemProperties.put("fs.sftp.impl", SFTPFileSystem.class.getName());
     fileSystemProperties.put("fs.sftp.impl.disable.cache", "true");
     FTPLocation location = config.getLocation(collector);
@@ -192,6 +198,25 @@ public class FTPConfigTest {
       .setPassword(PASSWORD_WITHOUT_SPECIAL_CHARACTERS)
       .build();
     config.validate(collector);
+  }
+
+  @Test
+  public void testReservedFileSystemPropertiesAreIgnored() {
+    Map<String, String> properties = new HashMap<>();
+    properties.put("fs.sftp.impl", "org.apache.hadoop.fs.sftp.SFTPFileSystem");
+    properties.put("dfs.replication", "1");
+    properties.put("fs.sftp.connection.max", "2");
+    FTPConfig config = FTPConfig.builder()
+      .setType(FTPLocation.Type.SFTP)
+      .setHost(HOST)
+      .setPort(SFTP_DEFAULT_PORT)
+      .setPath(PATH)
+      .setUser(USER)
+      .setPassword(PASSWORD_WITHOUT_SPECIAL_CHARACTERS)
+      .setFileSystemProperties(properties)
+      .build();
+
+    Assert.assertEquals(Collections.singletonMap("fs.sftp.connection.max", "2"), config.getFileSystemProperties());
   }
 
   @Test

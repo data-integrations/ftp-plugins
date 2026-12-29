@@ -392,7 +392,7 @@ public class FTPConfig extends PluginConfig implements FileSourceProperties {
     if (Strings.isNullOrEmpty(fileSystemProperties)) {
       return Collections.emptyMap();
     }
-    return GSON.fromJson(fileSystemProperties, MAP_STRING_STRING_TYPE);
+    return FileSystemPropertyFilter.filter(GSON.fromJson(fileSystemProperties, MAP_STRING_STRING_TYPE));
   }
 
   @VisibleForTesting
