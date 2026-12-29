@@ -55,3 +55,10 @@ path and returns the list of files that match the specified pattern.
 exists. If set to true it will treat the not present folder as 0 input and log a warning. Default is false.
 
 **File System Properties:** Additional properties to use with the InputFormat when reading the data.
+Only `fs.sftp.connection.max`, `fs.ftp.data.connection.mode`, `fs.ftp.transfer.mode`, `fs.ftp.timeout`,
+`mapreduce.input.fileinputformat.input.dir.recursive`,
+`mapreduce.input.fileinputformat.input.dir.nonrecursive.ignore.subdirs`,
+`mapreduce.input.fileinputformat.list-status.num-threads`, `mapreduce.input.fileinputformat.split.maxsize`,
+`mapreduce.input.linerecordreader.line.maxlength`, `mapred.input.dir.recursive`, `mapred.max.split.size`,
+`mapred.linerecordreader.maxlength`, and `textinputformat.record.delimiter` are supported.
+Other properties and values containing `${` are ignored with a warning.

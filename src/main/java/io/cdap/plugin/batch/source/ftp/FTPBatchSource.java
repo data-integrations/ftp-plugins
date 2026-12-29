@@ -18,6 +18,7 @@ package io.cdap.plugin.batch.source.ftp;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.reflect.TypeToken;
 import com.google.gson.Gson;
 import io.cdap.cdap.api.annotation.Description;
@@ -63,9 +64,10 @@ import javax.ws.rs.core.UriBuilder;
 public class FTPBatchSource extends AbstractFileSource<FTPBatchSource.FTPBatchSourceConfig> {
   public static final Logger LOG = LoggerFactory.getLogger(FTPBatchSource.class);
   private static final String NAME_FILE_SYSTEM_PROPERTIES = "fileSystemProperties";
-  private static final String FS_SFTP_IMPL = "fs.sftp.impl";
-  private static final String FS_SFTP_IMPL_CACHE = "fs.sftp.impl.disable.cache";
-  private static final String SFTP_FS_CLASS = SFTPFileSystem.class.getName();
+  // properties that make Hadoop use the file systems of this plugin, always set last so that they can't be overridden
+  private static final Map<String, String> FILE_SYSTEM_CLASSES = ImmutableMap.of(
+    "fs.ftp.impl", FTPFileSystem.class.getName(), "fs.ftp.impl.disable.cache", "true",
+    "fs.sftp.impl", SFTPFileSystem.class.getName(), "fs.sftp.impl.disable.cache", "true");
   private static final String FTP_PROTOCOL = "ftp";
   private static final String SFTP_PROTOCOL = "sftp";
   private static final String PATH = "path";
@@ -98,12 +100,9 @@ public class FTPBatchSource extends AbstractFileSource<FTPBatchSource.FTPBatchSo
     FailureCollector failureCollector = context == null ? null : context.getFailureCollector();
     Map<String, String> properties = new HashMap<>(config.getFileSystemProperties(failureCollector));
 
-    if (!properties.containsKey(FS_SFTP_IMPL)) {
-      properties.put(FS_SFTP_IMPL, SFTP_FS_CLASS);
-      properties.put(FS_SFTP_IMPL_CACHE, "true");
-    }
     // Limit the number of splits to 1 since FTPInputStream does not support seek;
     properties.put(FileInputFormat.SPLIT_MINSIZE, Long.toString(Long.MAX_VALUE));
+    properties.putAll(FILE_SYSTEM_CLASSES);
     return properties;
   }
 
@@ -215,10 +214,8 @@ public class FTPBatchSource extends AbstractFileSource<FTPBatchSource.FTPBatchSo
           for (Map.Entry<String, String> entry : fsp.entrySet()) {
             conf.set(entry.getKey(), entry.getValue());
           }
-          String protocol = urlInfo.toUri().getScheme();
-          if (protocol.equals(SFTP_PROTOCOL)) {
-            conf.set(FS_SFTP_IMPL, SFTP_FS_CLASS);
-            conf.setBoolean(FS_SFTP_IMPL_CACHE, true);
+          for (Map.Entry<String, String> entry : FILE_SYSTEM_CLASSES.entrySet()) {
+            conf.set(entry.getKey(), entry.getValue());
           }
           FileSystem fs = JobUtils.applyWithExtraClassLoader(job, getClass().getClassLoader(),
               f -> FileSystem.get(urlInfo.toUri(), conf));
@@ -356,7 +353,8 @@ public class FTPBatchSource extends AbstractFileSource<FTPBatchSource.FTPBatchSo
     Map<String, String> getFileSystemProperties(@Nullable FailureCollector collector) {
       HashMap<String, String> fileSystemPropertiesMap = new HashMap<>();
       if (!Strings.isNullOrEmpty(fileSystemProperties)) {
-        fileSystemPropertiesMap.putAll(GSON.fromJson(fileSystemProperties, MAP_STRING_STRING_TYPE));
+        fileSystemPropertiesMap.putAll(
+          FileSystemPropertyFilter.filter(GSON.fromJson(fileSystemProperties, MAP_STRING_STRING_TYPE)));
       }
 
       if (!containsMacro(PATH) && authContainsSpecialCharacters()) {
