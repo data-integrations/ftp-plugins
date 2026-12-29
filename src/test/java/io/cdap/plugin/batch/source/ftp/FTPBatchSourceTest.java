@@ -23,6 +23,7 @@ import io.cdap.cdap.etl.mock.common.MockPipelineConfigurer;
 import io.cdap.cdap.etl.mock.validation.MockFailureCollector;
 import io.cdap.plugin.format.delimited.input.CSVInputFormatProvider;
 import io.cdap.plugin.format.delimited.input.DelimitedConfig;
+import org.apache.hadoop.mapreduce.lib.input.FileInputFormat;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -52,8 +53,7 @@ public class FTPBatchSourceTest {
   private static final String PATH = "/user-look-here.txt";
   private static final String FTP_PREFIX = "ftp";
   private static final String SFTP_PREFIX = "sftp";
-  private static final String SFTP_FS_CLASS = "org.apache.hadoop.fs.sftp.SFTPFileSystem";
-  private static final String FS_SFTP_IMPL = "fs.sftp.impl";
+  private static final String SFTP_CONNECTIONS = "fs.sftp.connection.max";
   private static FakeFtpServer ftpServer;
   private static int ftpServerPort;
 
@@ -172,12 +172,11 @@ public class FTPBatchSourceTest {
     FTPBatchSource.FTPBatchSourceConfig config = new FTPBatchSource.FTPBatchSourceConfig();
     config.configuration(String.format("%s://%s:%s@%s:%d%s", FTP_PREFIX, USER, PASSWORD_WITHOUT_SPECIAL_CHARACTERS,
                                        HOST, FTP_DEFAULT_PORT, PATH),
-                         "{\"fs.sftp.impl\": \"org.apache.hadoop.fs.sftp.SFTPFileSystem\"}");
+                         "{\"fs.sftp.connection.max\": \"2\"}");
     config.validate(collector);
     Assert.assertEquals(config.getPathFromConfig(), config.getPath());
     Assert.assertEquals(1, config.getFileSystemProperties(collector).size());
-    Assert.assertEquals(SFTP_FS_CLASS,
-                        config.getFileSystemProperties(collector).get(FS_SFTP_IMPL));
+    Assert.assertEquals("2", config.getFileSystemProperties(collector).get(SFTP_CONNECTIONS));
   }
 
   @Test
@@ -187,14 +186,14 @@ public class FTPBatchSourceTest {
     final HashMap<String, String> fileSystemProperties = new HashMap<>();
     config.configuration(String.format("%s://%s:%s@%s:%d%s", FTP_PREFIX, USER, PASSWORD_WITH_SPECIAL_CHARACTERS,
                                        HOST, FTP_DEFAULT_PORT, PATH),
-                         "{\"fs.sftp.impl\": \"org.apache.hadoop.fs.sftp.SFTPFileSystem\"}");
+                         "{\"fs.sftp.connection.max\": \"2\"}");
     config.validate(collector);
 
     fileSystemProperties.put("fs.ftp.host", HOST);
     fileSystemProperties.put(String.format("fs.ftp.user.%s", HOST), USER);
     fileSystemProperties.put(String.format("fs.ftp.password.%s", HOST), PASSWORD_WITH_SPECIAL_CHARACTERS);
     fileSystemProperties.put("fs.ftp.host.port", String.valueOf(FTP_DEFAULT_PORT));
-    fileSystemProperties.put(FS_SFTP_IMPL, SFTP_FS_CLASS);
+    fileSystemProperties.put(SFTP_CONNECTIONS, "2");
     Assert.assertEquals(5, config.getFileSystemProperties(collector).size());
     Assert.assertEquals(fileSystemProperties, config.getFileSystemProperties(collector));
   }
@@ -206,16 +205,35 @@ public class FTPBatchSourceTest {
     final HashMap<String, String> fileSystemProperties = new HashMap<>();
     config.configuration(String.format("%s://%s:%s@%s:%d%s", SFTP_PREFIX, USER, PASSWORD_WITH_SPECIAL_CHARACTERS,
                                        HOST, SFTP_DEFAULT_PORT, PATH),
-                         "{\"fs.sftp.impl\": \"org.apache.hadoop.fs.sftp.SFTPFileSystem\"}");
+                         "{\"fs.sftp.connection.max\": \"2\"}");
     config.validate(collector);
 
     fileSystemProperties.put("fs.sftp.host", HOST);
     fileSystemProperties.put(String.format("fs.sftp.user.%s", HOST), USER);
     fileSystemProperties.put(String.format("fs.sftp.password.%s.%s", HOST, USER), PASSWORD_WITH_SPECIAL_CHARACTERS);
     fileSystemProperties.put("fs.sftp.host.port", String.valueOf(SFTP_DEFAULT_PORT));
-    fileSystemProperties.put(FS_SFTP_IMPL, SFTP_FS_CLASS);
+    fileSystemProperties.put(SFTP_CONNECTIONS, "2");
     Assert.assertEquals(5, config.getFileSystemProperties(collector).size());
     Assert.assertEquals(fileSystemProperties, config.getFileSystemProperties(collector));
+  }
+
+  @Test
+  public void testFileSystemsOfPluginAreUsed() {
+    FTPBatchSource.FTPBatchSourceConfig config = new FTPBatchSource.FTPBatchSourceConfig();
+    config.configuration(String.format("%s://%s:%s@%s:%d%s", SFTP_PREFIX, USER, PASSWORD_WITHOUT_SPECIAL_CHARACTERS,
+                                       HOST, SFTP_DEFAULT_PORT, PATH),
+                         "{\"fs.sftp.impl\": \"org.apache.hadoop.fs.sftp.SFTPFileSystem\", " +
+                           "\" fs.ftp.impl\": \"org.apache.hadoop.fs.ftp.FTPFileSystem\", \"dfs.replication\": \"1\"}");
+
+    Map<String, String> properties = new FTPBatchSource(config).getFileSystemProperties(null);
+
+    Map<String, String> expected = new HashMap<>();
+    expected.put("fs.sftp.impl", SFTPFileSystem.class.getName());
+    expected.put("fs.sftp.impl.disable.cache", "true");
+    expected.put("fs.ftp.impl", FTPFileSystem.class.getName());
+    expected.put("fs.ftp.impl.disable.cache", "true");
+    expected.put(FileInputFormat.SPLIT_MINSIZE, Long.toString(Long.MAX_VALUE));
+    Assert.assertEquals(expected, properties);
   }
 
   @Test
