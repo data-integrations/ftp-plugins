@@ -35,7 +35,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.nio.file.FileSystemLoopException;
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.Vector;
 
 /** SFTP FileSystem.
@@ -52,6 +54,7 @@ public class SFTPFileSystem extends FileSystem {
 
   private static final int DEFAULT_SFTP_PORT = 22;
   private static final int DEFAULT_MAX_CONNECTION = 5;
+  private static final int MAX_LINK_DEPTH = 16;
   public static final int DEFAULT_BUFFER_SIZE = 1024 * 1024;
   public static final int DEFAULT_BLOCK_SIZE = 4 * 1024;
   public static final String FS_SFTP_USER_PREFIX = "fs.sftp.user.";
@@ -69,6 +72,7 @@ public class SFTPFileSystem extends FileSystem {
   public static final String E_FILE_STATUS = "Failed to get file status";
   public static final String E_FILE_NOTFOUND = "File %s does not exist.";
   public static final String E_FILE_EXIST = "File already exists: %s";
+  public static final String E_TOO_MANY_LINKS = "Too many levels of symbolic links: '%s'";
   public static final String E_CREATE_DIR =
     "create(): Mkdirs failed to create: %s";
   public static final String E_DIR_CREATE_FROMFILE =
@@ -96,7 +100,7 @@ public class SFTPFileSystem extends FileSystem {
 
     // get host information from URI
     String host = uriInfo.getHost();
-    host = (host == null) ? conf.get(FS_SFTP_HOST, null) : host;
+    host = (host == null) ? conf.getRaw(FS_SFTP_HOST) : host;
     if (host == null) {
       throw new IOException(E_HOST_NULL);
     }
@@ -121,7 +125,7 @@ public class SFTPFileSystem extends FileSystem {
       }
     }
 
-    String user = conf.get(FS_SFTP_USER_PREFIX + host);
+    String user = conf.getRaw(FS_SFTP_USER_PREFIX + host);
     if (user == null || user.equals("")) {
       throw new IllegalStateException(E_USER_NULL);
     }
@@ -140,11 +144,11 @@ public class SFTPFileSystem extends FileSystem {
   private ChannelSftp connect() throws IOException {
     Configuration conf = getConf();
 
-    String host = conf.get(FS_SFTP_HOST, null);
+    String host = conf.getRaw(FS_SFTP_HOST);
     int port = conf.getInt(FS_SFTP_HOST_PORT, DEFAULT_SFTP_PORT);
-    String user = conf.get(FS_SFTP_USER_PREFIX + host, null);
-    String pwd = conf.get(FS_SFTP_PASSWORD_PREFIX + host + "." + user, null);
-    String keyFile = conf.get(FS_SFTP_KEYFILE, null);
+    String user = conf.getRaw(FS_SFTP_USER_PREFIX + host);
+    String pwd = conf.getRaw(FS_SFTP_PASSWORD_PREFIX + host + "." + user);
+    String keyFile = conf.getRaw(FS_SFTP_KEYFILE);
 
     ChannelSftp channel =
       connectionPool.connect(host, port, user, pwd, keyFile);
@@ -198,13 +202,18 @@ public class SFTPFileSystem extends FileSystem {
    * method from within another method. Otherwise every API invocation incurs
    * the overhead of opening/closing a TCP connection.
    */
-  @SuppressWarnings("unchecked")
   private FileStatus getFileStatus(ChannelSftp client, Path file)
+    throws IOException {
+    return getFileStatus(client, file, 0);
+  }
+
+  @SuppressWarnings("unchecked")
+  private FileStatus getFileStatus(ChannelSftp client, Path file, int linkDepth)
     throws IOException {
     FileStatus fileStat = null;
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       throw new IOException(e);
     }
@@ -230,9 +239,9 @@ public class SFTPFileSystem extends FileSystem {
     }
     if (sftpFiles != null) {
       for (LsEntry sftpFile : sftpFiles) {
-        if (sftpFile.getFilename().equals(file.getName())) {
+        if (Objects.equals(sftpFile.getFilename(), file.getName())) {
           // file found in directory
-          fileStat = getFileStatus(client, sftpFile, parentPath);
+          fileStat = getFileStatus(client, sftpFile, parentPath, linkDepth);
           break;
         }
       }
@@ -250,26 +259,29 @@ public class SFTPFileSystem extends FileSystem {
    *
    * @param sftpFile
    * @param parentPath
+   * @param linkDepth number of links that were followed to get to this file
    * @return file status
    * @throws IOException
    */
   private FileStatus getFileStatus(ChannelSftp channel, LsEntry sftpFile,
-                                   Path parentPath) throws IOException {
+                                   Path parentPath, int linkDepth) throws IOException {
 
+    Path filePath = FTPPathUtils.getEntryPath(getUri(), parentPath, sftpFile.getFilename());
     SftpATTRS attr = sftpFile.getAttrs();
     long length = attr.getSize();
     boolean isDir = attr.isDir();
     boolean isLink = attr.isLink();
     if (isLink) {
-      String link = parentPath.toUri().getPath() + "/" + sftpFile.getFilename();
+      if (linkDepth >= MAX_LINK_DEPTH) {
+        throw new FileSystemLoopException(String.format(E_TOO_MANY_LINKS, filePath.toUri().getPath()));
+      }
       try {
-        link = channel.realpath(link);
-
-        Path linkParent = new Path("/", link);
-
-        FileStatus fstat = getFileStatus(channel, linkParent);
+        Path target = FTPPathUtils.getRealPath(channel.realpath(filePath.toUri().getPath()));
+        FileStatus fstat = getFileStatus(channel, target, linkDepth + 1);
         isDir = fstat.isDirectory();
         length = fstat.getLen();
+      } catch (FileSystemLoopException | IllegalArgumentException e) {
+        throw e;
       } catch (Exception e) {
         throw new IOException(e);
       }
@@ -285,11 +297,9 @@ public class SFTPFileSystem extends FileSystem {
     // id
     String user = Integer.toString(attr.getUId());
     String group = Integer.toString(attr.getGId());
-    Path filePath = new Path(parentPath, sftpFile.getFilename());
 
     return new FileStatus(length, isDir, blockReplication, blockSize, modTime,
-                          accessTime, permission, user, group, filePath.makeQualified(
-      this.getUri(), this.getWorkingDirectory()));
+                          accessTime, permission, user, group, filePath);
   }
 
   /**
@@ -312,7 +322,7 @@ public class SFTPFileSystem extends FileSystem {
     boolean created = true;
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       throw new IOException(e);
     }
@@ -365,7 +375,7 @@ public class SFTPFileSystem extends FileSystem {
     throws IOException {
     Path workDir;
     try {
-      workDir = new Path(channel.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
     } catch (SftpException e) {
       throw new IOException(e);
     }
@@ -417,7 +427,7 @@ public class SFTPFileSystem extends FileSystem {
     throws IOException {
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       throw new IOException(e);
     }
@@ -438,7 +448,7 @@ public class SFTPFileSystem extends FileSystem {
       String fname = entry.getFilename();
       // skip current and parent directory, ie. "." and ".."
       if (!".".equalsIgnoreCase(fname) && !"..".equalsIgnoreCase(fname)) {
-        fileStats.add(getFileStatus(client, entry, absolute));
+        fileStats.add(getFileStatus(client, entry, absolute, 0));
       }
     }
     return fileStats.toArray(new FileStatus[fileStats.size()]);
@@ -459,7 +469,7 @@ public class SFTPFileSystem extends FileSystem {
     throws IOException {
     Path workDir;
     try {
-      workDir = new Path(channel.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
     } catch (SftpException e) {
       throw new IOException(e);
     }
@@ -503,32 +513,39 @@ public class SFTPFileSystem extends FileSystem {
 
   @Override
   public FSDataInputStream open(Path f, int bufferSize) throws IOException {
+    checkPath(f);
     ChannelSftp channel = connect();
-    Path workDir;
     try {
-      workDir = new Path(channel.pwd());
-    } catch (SftpException e) {
-      throw new IOException(e);
-    }
-    Path absolute = makeAbsolute(workDir, f);
-    FileStatus fileStat = getFileStatus(channel, absolute);
-    if (fileStat.isDirectory()) {
-      disconnect(channel);
-      throw new IOException(String.format(E_PATH_DIR, f));
-    }
-    InputStream is;
-    try {
-      // the path could be a symbolic link, so get the real path
-      absolute = new Path("/", channel.realpath(absolute.toUri().getPath()));
+      Path workDir;
+      try {
+        workDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
+      } catch (SftpException e) {
+        throw new IOException(e);
+      }
+      Path absolute = makeAbsolute(workDir, f);
+      FileStatus fileStat = getFileStatus(channel, absolute);
+      if (fileStat.isDirectory()) {
+        throw new IOException(String.format(E_PATH_DIR, f));
+      }
+      InputStream is;
+      try {
+        // the path could be a symbolic link, so get the real path
+        absolute = FTPPathUtils.getRealPath(channel.realpath(absolute.toUri().getPath()));
 
-      is = channel.get(absolute.toUri().getPath());
-    } catch (SftpException e) {
-      throw new IOException(e);
-    }
+        is = channel.get(absolute.toUri().getPath());
+      } catch (SftpException e) {
+        throw new IOException(e);
+      }
 
-    FSDataInputStream fis =
-      new FSDataInputStream(new SFTPInputStream(is, channel, statistics));
-    return fis;
+      return new FSDataInputStream(new SFTPInputStream(is, channel, statistics));
+    } catch (IOException | RuntimeException e) {
+      try {
+        disconnect(channel);
+      } catch (IOException | RuntimeException disconnectException) {
+        e.addSuppressed(disconnectException);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -542,7 +559,7 @@ public class SFTPFileSystem extends FileSystem {
     final ChannelSftp client = connect();
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       throw new IOException(e);
     }
@@ -614,6 +631,7 @@ public class SFTPFileSystem extends FileSystem {
 
   @Override
   public FileStatus[] listStatus(Path f) throws IOException {
+    checkPath(f);
     ChannelSftp client = connect();
     try {
       FileStatus[] stats = listStatus(client, f);
@@ -639,7 +657,7 @@ public class SFTPFileSystem extends FileSystem {
     ChannelSftp channel = null;
     try {
       channel = connect();
-      Path homeDir = new Path(channel.pwd());
+      Path homeDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
       return homeDir;
     } catch (Exception ioe) {
       return null;
@@ -665,6 +683,7 @@ public class SFTPFileSystem extends FileSystem {
 
   @Override
   public FileStatus getFileStatus(Path f) throws IOException {
+    checkPath(f);
     ChannelSftp channel = connect();
     try {
       FileStatus status = getFileStatus(channel, f);
