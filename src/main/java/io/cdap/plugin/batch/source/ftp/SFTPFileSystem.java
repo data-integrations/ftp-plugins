@@ -24,6 +24,7 @@ import com.jcraft.jsch.SftpException;
 import io.cdap.cdap.api.exception.ErrorCategory;
 import io.cdap.cdap.api.exception.ErrorType;
 import io.cdap.cdap.api.exception.ErrorUtils;
+import io.cdap.cdap.api.exception.ProgramFailureException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FSDataOutputStream;
@@ -40,6 +41,7 @@ import java.io.OutputStream;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.Vector;
 
 /** SFTP FileSystem.
@@ -56,6 +58,7 @@ public class SFTPFileSystem extends FileSystem {
 
   private static final int DEFAULT_SFTP_PORT = 22;
   private static final int DEFAULT_MAX_CONNECTION = 5;
+  private static final int MAX_LINK_DEPTH = 16;
   public static final int DEFAULT_BUFFER_SIZE = 1024 * 1024;
   public static final int DEFAULT_BLOCK_SIZE = 4 * 1024;
   public static final String FS_SFTP_USER_PREFIX = "fs.sftp.user.";
@@ -73,6 +76,7 @@ public class SFTPFileSystem extends FileSystem {
   public static final String E_FILE_STATUS = "Failed to get file status";
   public static final String E_FILE_NOTFOUND = "File %s does not exist.";
   public static final String E_FILE_EXIST = "File already exists: %s";
+  public static final String E_TOO_MANY_LINKS = "Too many levels of symbolic links: '%s'";
   public static final String E_CREATE_DIR =
     "create(): Mkdirs failed to create: %s";
   public static final String E_DIR_CREATE_FROMFILE =
@@ -102,7 +106,7 @@ public class SFTPFileSystem extends FileSystem {
 
     // get host information from URI
     String host = uriInfo.getHost();
-    host = (host == null) ? conf.get(FS_SFTP_HOST, null) : host;
+    host = (host == null) ? conf.getRaw(FS_SFTP_HOST) : host;
     if (host == null) {
       String errorMessage = "Invalid host name specified. Host name cannot be null.";
       throw ErrorUtils.getProgramFailureException(
@@ -130,7 +134,7 @@ public class SFTPFileSystem extends FileSystem {
       }
     }
 
-    String user = conf.get(FS_SFTP_USER_PREFIX + host);
+    String user = conf.getRaw(FS_SFTP_USER_PREFIX + host);
     if (user == null || user.equals("")) {
       throw new IllegalStateException(E_USER_NULL);
     }
@@ -149,11 +153,11 @@ public class SFTPFileSystem extends FileSystem {
   private ChannelSftp connect() throws IOException {
     Configuration conf = getConf();
 
-    String host = conf.get(FS_SFTP_HOST, null);
+    String host = conf.getRaw(FS_SFTP_HOST);
     int port = conf.getInt(FS_SFTP_HOST_PORT, DEFAULT_SFTP_PORT);
-    String user = conf.get(FS_SFTP_USER_PREFIX + host, null);
-    String pwd = conf.get(FS_SFTP_PASSWORD_PREFIX + host + "." + user, null);
-    String keyFile = conf.get(FS_SFTP_KEYFILE, null);
+    String user = conf.getRaw(FS_SFTP_USER_PREFIX + host);
+    String pwd = conf.getRaw(FS_SFTP_PASSWORD_PREFIX + host + "." + user);
+    String keyFile = conf.getRaw(FS_SFTP_KEYFILE);
     int connectTimeout = conf.getInt(FS_CONNECT_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT_MS);
 
     ChannelSftp channel =
@@ -213,13 +217,18 @@ public class SFTPFileSystem extends FileSystem {
    * method from within another method. Otherwise every API invocation incurs
    * the overhead of opening/closing a TCP connection.
    */
-  @SuppressWarnings("unchecked")
   private FileStatus getFileStatus(ChannelSftp client, Path file)
+    throws IOException {
+    return getFileStatus(client, file, 0);
+  }
+
+  @SuppressWarnings("unchecked")
+  private FileStatus getFileStatus(ChannelSftp client, Path file, int linkDepth)
     throws IOException {
     FileStatus fileStat = null;
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       String errorReason = String.format("Failed to retrieve working directory for the SFTP client while " +
                                            "accessing file '%s'.", file);
@@ -251,9 +260,9 @@ public class SFTPFileSystem extends FileSystem {
     }
     if (sftpFiles != null) {
       for (LsEntry sftpFile : sftpFiles) {
-        if (sftpFile.getFilename().equals(file.getName())) {
+        if (Objects.equals(sftpFile.getFilename(), file.getName())) {
           // file found in directory
-          fileStat = getFileStatus(client, sftpFile, parentPath);
+          fileStat = getFileStatus(client, sftpFile, parentPath, linkDepth);
           break;
         }
       }
@@ -271,26 +280,32 @@ public class SFTPFileSystem extends FileSystem {
    *
    * @param sftpFile
    * @param parentPath
+   * @param linkDepth number of links that were followed to get to this file
    * @return file status
-   * @throws IOException
    */
   private FileStatus getFileStatus(ChannelSftp channel, LsEntry sftpFile,
-                                   Path parentPath) {
+                                   Path parentPath, int linkDepth) {
 
+    Path filePath = FTPPathUtils.getEntryPath(getUri(), parentPath, sftpFile.getFilename());
     SftpATTRS attr = sftpFile.getAttrs();
     long length = attr.getSize();
     boolean isDir = attr.isDir();
     boolean isLink = attr.isLink();
     if (isLink) {
-      String link = parentPath.toUri().getPath() + "/" + sftpFile.getFilename();
+      if (linkDepth >= MAX_LINK_DEPTH) {
+        String errorMessage = String.format(E_TOO_MANY_LINKS, filePath.toUri().getPath());
+        throw ErrorUtils.getProgramFailureException(
+          new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorMessage, errorMessage, ErrorType.USER,
+          false, null);
+      }
       try {
-        link = channel.realpath(link);
-
-        Path linkParent = new Path("/", link);
-
-        FileStatus fstat = getFileStatus(channel, linkParent);
+        Path target = FTPPathUtils.getRealPath(channel.realpath(filePath.toUri().getPath()));
+        FileStatus fstat = getFileStatus(channel, target, linkDepth + 1);
         isDir = fstat.isDirectory();
         length = fstat.getLen();
+      } catch (ProgramFailureException | IllegalArgumentException e) {
+        // already has the details, for example an invalid link target or too many links
+        throw e;
       } catch (Exception e) {
         String errorReason = String.format("Failed to get file status '%s'. Verify that the file exists and the" +
                                              " provided path: %s is correct.", sftpFile, parentPath);
@@ -312,11 +327,9 @@ public class SFTPFileSystem extends FileSystem {
     // id
     String user = Integer.toString(attr.getUId());
     String group = Integer.toString(attr.getGId());
-    Path filePath = new Path(parentPath, sftpFile.getFilename());
 
     return new FileStatus(length, isDir, blockReplication, blockSize, modTime,
-                          accessTime, permission, user, group, filePath.makeQualified(
-      this.getUri(), this.getWorkingDirectory()));
+                          accessTime, permission, user, group, filePath);
   }
 
   /**
@@ -339,7 +352,7 @@ public class SFTPFileSystem extends FileSystem {
     boolean created = true;
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       String errorReason =  "Failed to retrieve the current working directory on the SFTP server. Ensure the SFTP" +
         " connection and user permissions are properly configured.";
@@ -408,7 +421,7 @@ public class SFTPFileSystem extends FileSystem {
     throws IOException {
     Path workDir;
     try {
-      workDir = new Path(channel.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
     } catch (SftpException e) {
       String errorReason =  "Failed to retrieve the current working directory on the SFTP server.";
       throw ErrorUtils.getProgramFailureException(
@@ -466,7 +479,7 @@ public class SFTPFileSystem extends FileSystem {
     throws IOException {
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       String errorReason = String.format("Failed to retrieve the current working directory for the SFTP client.");
       throw ErrorUtils.getProgramFailureException(
@@ -494,7 +507,7 @@ public class SFTPFileSystem extends FileSystem {
       String fname = entry.getFilename();
       // skip current and parent directory, ie. "." and ".."
       if (!".".equalsIgnoreCase(fname) && !"..".equalsIgnoreCase(fname)) {
-        fileStats.add(getFileStatus(client, entry, absolute));
+        fileStats.add(getFileStatus(client, entry, absolute, 0));
       }
     }
     return fileStats.toArray(new FileStatus[fileStats.size()]);
@@ -514,7 +527,7 @@ public class SFTPFileSystem extends FileSystem {
   private boolean rename(ChannelSftp channel, Path src, Path dst) {
     Path workDir;
     try {
-      workDir = new Path(channel.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
     } catch (SftpException e) {
       String errorReason = String.format("Failed to retrieve the current working directory for the SFTP client.");
       String errorMessage = String.format("Failed to retrieve the working directory for the SFTP client. " +
@@ -571,42 +584,49 @@ public class SFTPFileSystem extends FileSystem {
 
   @Override
   public FSDataInputStream open(Path f, int bufferSize) throws IOException {
+    checkPath(f);
     ChannelSftp channel = connect();
-    Path workDir;
     try {
-      workDir = new Path(channel.pwd());
-    } catch (SftpException e) {
-      String errorReason = String.format("Failed to retrieve the current working directory for the SFTP client.");
-      throw ErrorUtils.getProgramFailureException(
-        new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorReason, e.getMessage(), ErrorType.UNKNOWN,
-        true, null);
-    }
-    Path absolute = makeAbsolute(workDir, f);
-    FileStatus fileStat = getFileStatus(channel, absolute);
-    if (fileStat.isDirectory()) {
-      disconnect(channel);
-      String errorMessage = String.format(E_PATH_DIR, f);
-      throw ErrorUtils.getProgramFailureException(
-        new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorMessage, errorMessage, ErrorType.USER,
-        false, null);
-    }
-    InputStream is;
-    try {
-      // the path could be a symbolic link, so get the real path
-      absolute = new Path("/", channel.realpath(absolute.toUri().getPath()));
+      Path workDir;
+      try {
+        workDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
+      } catch (SftpException e) {
+        String errorReason = "Failed to retrieve the current working directory for the SFTP client.";
+        throw ErrorUtils.getProgramFailureException(
+          new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorReason, e.getMessage(), ErrorType.UNKNOWN,
+          true, null);
+      }
+      Path absolute = makeAbsolute(workDir, f);
+      FileStatus fileStat = getFileStatus(channel, absolute);
+      if (fileStat.isDirectory()) {
+        String errorMessage = String.format(E_PATH_DIR, f);
+        throw ErrorUtils.getProgramFailureException(
+          new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorMessage, errorMessage, ErrorType.USER,
+          false, null);
+      }
+      InputStream is;
+      try {
+        // the path could be a symbolic link, so get the real path
+        absolute = FTPPathUtils.getRealPath(channel.realpath(absolute.toUri().getPath()));
 
-      is = channel.get(absolute.toUri().getPath());
-    } catch (SftpException e) {
-      String errorReason = String.format("Failed to retrieve input stream for file '%s'. Verify that the file" +
-                                           " exists and the path is correct.", absolute);
-      throw ErrorUtils.getProgramFailureException(
-        new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorReason, e.getMessage(), ErrorType.UNKNOWN,
-        true, null);
-    }
+        is = channel.get(absolute.toUri().getPath());
+      } catch (SftpException e) {
+        String errorReason = String.format("Failed to retrieve input stream for file '%s'. Verify that the file" +
+                                             " exists and the path is correct.", absolute);
+        throw ErrorUtils.getProgramFailureException(
+          new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorReason, e.getMessage(), ErrorType.UNKNOWN,
+          true, null);
+      }
 
-    FSDataInputStream fis =
-      new FSDataInputStream(new SFTPInputStream(is, channel, statistics));
-    return fis;
+      return new FSDataInputStream(new SFTPInputStream(is, channel, statistics));
+    } catch (IOException | RuntimeException e) {
+      try {
+        disconnect(channel);
+      } catch (IOException | RuntimeException disconnectException) {
+        e.addSuppressed(disconnectException);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -620,7 +640,7 @@ public class SFTPFileSystem extends FileSystem {
     final ChannelSftp client = connect();
     Path workDir;
     try {
-      workDir = new Path(client.pwd());
+      workDir = FTPPathUtils.getWorkingDirectory(client.pwd());
     } catch (SftpException e) {
       String errorReason = "Failed to retrieve the current working directory for the SFTP client.";
       throw ErrorUtils.getProgramFailureException(
@@ -710,6 +730,7 @@ public class SFTPFileSystem extends FileSystem {
 
   @Override
   public FileStatus[] listStatus(Path f) throws IOException {
+    checkPath(f);
     ChannelSftp client = connect();
     try {
       FileStatus[] stats = listStatus(client, f);
@@ -735,7 +756,7 @@ public class SFTPFileSystem extends FileSystem {
     ChannelSftp channel = null;
     try {
       channel = connect();
-      Path homeDir = new Path(channel.pwd());
+      Path homeDir = FTPPathUtils.getWorkingDirectory(channel.pwd());
       return homeDir;
     } catch (Exception ioe) {
       return null;
@@ -761,6 +782,7 @@ public class SFTPFileSystem extends FileSystem {
 
   @Override
   public FileStatus getFileStatus(Path f) throws IOException {
+    checkPath(f);
     ChannelSftp channel = connect();
     try {
       FileStatus status = getFileStatus(channel, f);

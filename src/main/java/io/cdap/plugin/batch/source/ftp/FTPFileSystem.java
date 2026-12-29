@@ -39,6 +39,8 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * FTP FileSystem.
@@ -78,7 +80,7 @@ public class FTPFileSystem extends FileSystem {
     super.initialize(uri, conf);
     // get host information from uri (overrides info in conf)
     String host = uri.getHost();
-    host = (host == null) ? conf.get("fs.ftp.host", null) : host;
+    host = (host == null) ? conf.getRaw("fs.ftp.host") : host;
     if (host == null) {
       String errorMessage = "Invalid host name specified. Host name cannot be null.";
       throw ErrorUtils.getProgramFailureException(
@@ -92,8 +94,8 @@ public class FTPFileSystem extends FileSystem {
     port = (port == -1) ? FTP.DEFAULT_PORT : port;
     conf.setInt("fs.ftp.host.port", port);
 
-    String user = conf.get("fs.ftp.user." + host, null);
-    String password = conf.get("fs.ftp.password." + host, null);
+    String user = conf.getRaw("fs.ftp.user." + host);
+    String password = conf.getRaw("fs.ftp.password." + host);
     if (user == null) {
       String errorMessage = "Invalid user name specified. User name cannot be null.";
       throw ErrorUtils.getProgramFailureException(new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN),
@@ -119,10 +121,10 @@ public class FTPFileSystem extends FileSystem {
   private FTPClient connect() throws IOException {
     FTPClient client = null;
     Configuration conf = getConf();
-    String host = conf.get("fs.ftp.host");
+    String host = conf.getRaw("fs.ftp.host");
     int port = conf.getInt("fs.ftp.host.port", FTP.DEFAULT_PORT);
-    String user = conf.get("fs.ftp.user." + host);
-    String password = conf.get("fs.ftp.password." + host);
+    String user = conf.getRaw("fs.ftp.user." + host);
+    String password = conf.getRaw("fs.ftp.password." + host);
     int connectTimeout = conf.getInt(FS_CONNECT_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT_MS);
     client = new FTPClient();
     client.setConnectTimeout(connectTimeout);
@@ -186,40 +188,51 @@ public class FTPFileSystem extends FileSystem {
 
   @Override
   public FSDataInputStream open(Path file, int bufferSize) throws IOException {
+    checkPath(file);
     FTPClient client = connect();
-    Path workDir = new Path(client.printWorkingDirectory());
-    Path absolute = makeAbsolute(workDir, file);
-    FileStatus fileStat = getFileStatus(client, absolute);
-    if (fileStat.isDirectory()) {
-      disconnect(client);
-      String errorMessage = String.format("Failed to open path '%s': it is a directory.", file);
-      throw ErrorUtils.getProgramFailureException(
-        new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN),
-        errorMessage, errorMessage, ErrorType.USER, false, null);
+    try {
+      Path workDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
+      Path absolute = makeAbsolute(workDir, file);
+      FileStatus fileStat = getFileStatus(client, absolute);
+      if (fileStat.isDirectory()) {
+        String errorMessage = String.format("Failed to open path '%s': it is a directory.", file);
+        throw ErrorUtils.getProgramFailureException(
+          new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN),
+          errorMessage, errorMessage, ErrorType.USER, false, null);
+      }
+      client.allocate(bufferSize);
+      Path parent = absolute.getParent();
+      // Change to parent directory on the
+      // server. Only then can we read the
+      // file
+      // on the server by opening up an InputStream. As a side effect the working
+      // directory on the server is changed to the parent directory of the file.
+      // The FTP client connection is closed when close() is called on the
+      // FSDataInputStream.
+      client.changeWorkingDirectory(parent.toUri().getPath());
+      InputStream is = client.retrieveFileStream(file.getName());
+      FSDataInputStream fis = new FSDataInputStream(new FTPInputStream(is,
+                                                                       client, statistics));
+      if (!FTPReply.isPositivePreliminary(client.getReplyCode())) {
+        // The ftpClient is an inconsistent state. Must close the stream
+        // which in turn will logout and disconnect from FTP server
+        fis.close();
+        String errorMessage = String.format("Unable to open file: '%s'. Aborting operation.", file);
+        throw ErrorUtils.getProgramFailureException(
+          new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorMessage, errorMessage,
+          ErrorType.UNKNOWN, true, null);
+      }
+      return fis;
+    } catch (IOException | RuntimeException e) {
+      if (client.isConnected()) {
+        try {
+          disconnect(client);
+        } catch (IOException | RuntimeException disconnectException) {
+          e.addSuppressed(disconnectException);
+        }
+      }
+      throw e;
     }
-    client.allocate(bufferSize);
-    Path parent = absolute.getParent();
-    // Change to parent directory on the
-    // server. Only then can we read the
-    // file
-    // on the server by opening up an InputStream. As a side effect the working
-    // directory on the server is changed to the parent directory of the file.
-    // The FTP client connection is closed when close() is called on the
-    // FSDataInputStream.
-    client.changeWorkingDirectory(parent.toUri().getPath());
-    InputStream is = client.retrieveFileStream(file.getName());
-    FSDataInputStream fis = new FSDataInputStream(new FTPInputStream(is,
-                                                                     client, statistics));
-    if (!FTPReply.isPositivePreliminary(client.getReplyCode())) {
-      // The ftpClient is an inconsistent state. Must close the stream
-      // which in turn will logout and disconnect from FTP server
-      fis.close();
-      String errorMessage = String.format("Unable to open file: '%s'. Aborting operation.", file);
-      throw ErrorUtils.getProgramFailureException(
-        new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN), errorMessage, errorMessage,
-        ErrorType.UNKNOWN, true, null);
-    }
-    return fis;
   }
 
   /**
@@ -231,7 +244,7 @@ public class FTPFileSystem extends FileSystem {
                                    boolean overwrite, int bufferSize, short replication, long blockSize,
                                    Progressable progress) throws IOException {
     final FTPClient client = connect();
-    Path workDir = new Path(client.printWorkingDirectory());
+    Path workDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
     Path absolute = makeAbsolute(workDir, file);
     if (exists(client, file)) {
       if (overwrite) {
@@ -342,7 +355,7 @@ public class FTPFileSystem extends FileSystem {
    */
   private boolean delete(FTPClient client, Path file, boolean recursive)
     throws IOException {
-    Path workDir = new Path(client.printWorkingDirectory());
+    Path workDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
     Path absolute = makeAbsolute(workDir, file);
     String pathName = absolute.toUri().getPath();
     FileStatus fileStat = getFileStatus(client, absolute);
@@ -393,6 +406,7 @@ public class FTPFileSystem extends FileSystem {
 
   @Override
   public FileStatus[] listStatus(Path file) throws IOException {
+    checkPath(file);
     FTPClient client = connect();
     try {
       FileStatus[] stats = listStatus(client, file);
@@ -409,22 +423,25 @@ public class FTPFileSystem extends FileSystem {
    */
   private FileStatus[] listStatus(FTPClient client, Path file)
     throws IOException {
-    Path workDir = new Path(client.printWorkingDirectory());
+    Path workDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
     Path absolute = makeAbsolute(workDir, file);
     FileStatus fileStat = getFileStatus(client, absolute);
     if (fileStat.isFile()) {
       return new FileStatus[]{fileStat};
     }
     FTPFile[] ftpFiles = client.listFiles(absolute.toUri().getPath());
-    FileStatus[] fileStats = new FileStatus[ftpFiles.length];
-    for (int i = 0; i < ftpFiles.length; i++) {
-      fileStats[i] = getFileStatus(ftpFiles[i], absolute);
+    if (ftpFiles == null) {
+      return new FileStatus[0];
     }
-    return fileStats;
+    return Arrays.stream(ftpFiles)
+      .filter(ftpFile -> !FTPPathUtils.isDotSegment(ftpFile.getName()))
+      .map(ftpFile -> getFileStatus(ftpFile, absolute))
+      .toArray(FileStatus[]::new);
   }
 
   @Override
   public FileStatus getFileStatus(Path file) throws IOException {
+    checkPath(file);
     FTPClient client = connect();
     try {
       FileStatus status = getFileStatus(client, file);
@@ -442,7 +459,7 @@ public class FTPFileSystem extends FileSystem {
   private FileStatus getFileStatus(FTPClient client, Path file)
     throws IOException {
     FileStatus fileStat = null;
-    Path workDir = new Path(client.printWorkingDirectory());
+    Path workDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
     Path absolute = makeAbsolute(workDir, file);
     Path parentPath = absolute.getParent();
     if (parentPath == null) { // root dir
@@ -459,7 +476,7 @@ public class FTPFileSystem extends FileSystem {
     FTPFile[] ftpFiles = client.listFiles(pathName);
     if (ftpFiles != null) {
       for (FTPFile ftpFile : ftpFiles) {
-        if (ftpFile.getName().equals(file.getName())) { // file found in dir
+        if (Objects.equals(ftpFile.getName(), file.getName())) { // file found in dir
           fileStat = getFileStatus(ftpFile, parentPath);
           break;
         }
@@ -492,9 +509,9 @@ public class FTPFileSystem extends FileSystem {
     FsPermission permission = getPermissions(ftpFile);
     String user = ftpFile.getUser();
     String group = ftpFile.getGroup();
-    Path filePath = new Path(parentPath, ftpFile.getName());
+    Path filePath = FTPPathUtils.getEntryPath(getUri(), parentPath, ftpFile.getName());
     return new FileStatus(length, isDir, blockReplication, blockSize, modTime,
-                          accessTime, permission, user, group, filePath.makeQualified(this));
+                          accessTime, permission, user, group, filePath);
   }
 
   @Override
@@ -516,7 +533,7 @@ public class FTPFileSystem extends FileSystem {
   private boolean mkdirs(FTPClient client, Path file, FsPermission permission)
     throws IOException {
     boolean created = true;
-    Path workDir = new Path(client.printWorkingDirectory());
+    Path workDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
     Path absolute = makeAbsolute(workDir, file);
     String pathName = absolute.getName();
     if (!exists(client, absolute)) {
@@ -581,7 +598,7 @@ public class FTPFileSystem extends FileSystem {
    */
   private boolean rename(FTPClient client, Path src, Path dst)
     throws IOException {
-    Path workDir = new Path(client.printWorkingDirectory());
+    Path workDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
     Path absoluteSrc = makeAbsolute(workDir, src);
     Path absoluteDst = makeAbsolute(workDir, dst);
     if (!exists(client, absoluteSrc)) {
@@ -624,7 +641,7 @@ public class FTPFileSystem extends FileSystem {
     FTPClient client = null;
     try {
       client = connect();
-      Path homeDir = new Path(client.printWorkingDirectory());
+      Path homeDir = FTPPathUtils.getWorkingDirectory(client.printWorkingDirectory());
       return homeDir;
     } catch (IOException ioe) {
       throw new FTPException("Failed to get home directory", ioe);
