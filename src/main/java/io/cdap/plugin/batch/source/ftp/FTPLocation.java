@@ -74,11 +74,8 @@ public class FTPLocation {
       case FTP:
         // password for ftp and sftp are specified slightly differently...
         properties.put(String.format("fs.%s.password.%s", type.scheme, host), password);
-        properties.put("fs.ftp.impl", FTPFileSystem.class.getName());
         break;
       case SFTP:
-        properties.put("fs.sftp.impl", SFTPFileSystem.class.getName());
-        properties.put("fs.sftp.impl.disable.cache", "true");
         properties.put(String.format("fs.%s.password.%s.%s", type.scheme, host, user), password);
         break;
       default:
@@ -87,6 +84,11 @@ public class FTPLocation {
         throw ErrorUtils.getProgramFailureException(new ErrorCategory(ErrorCategory.ErrorCategoryEnum.PLUGIN),
           errorMessage, errorMessage, ErrorType.USER, false, null);
     }
+    // always use the file systems of this plugin
+    properties.put("fs.ftp.impl", FTPFileSystem.class.getName());
+    properties.put("fs.ftp.impl.disable.cache", "true");
+    properties.put("fs.sftp.impl", SFTPFileSystem.class.getName());
+    properties.put("fs.sftp.impl.disable.cache", "true");
     // Limit the number of splits to 1 since FTPInputStream does not support seek;
     properties.put(FileInputFormat.SPLIT_MINSIZE, Long.toString(Long.MAX_VALUE));
     return properties;
